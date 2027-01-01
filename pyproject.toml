@@ -1,0 +1,27 @@
+# version: 0.1.0
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "newser"
+version = "0.1.0"
+description = "Reads Telegram sources and reposts filtered, merged news"
+requires-python = ">=3.11"
+dependencies = [
+    "telethon>=1.45,<2",
+    "openai",
+    "httpx",
+    "PyYAML",
+    "beautifulsoup4",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["newser"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]

@@ -1,0 +1,8 @@
+# version: 0.1.0
+source: "https://t.me/mock_world"
+summarize: true
+report_unverified: true
+drop:
+  - "Advertisements and sponsored content."
+bypass:
+  - "Anything about the Mockville public library."

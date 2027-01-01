@@ -1,0 +1,12 @@
+# version: 0.1.0
+[Unit]
+Description=newser
+
+[Service]
+ExecStart=%h/.local/share/newser/venv/bin/python -m newser run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

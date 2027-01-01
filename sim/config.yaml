@@ -1,0 +1,29 @@
+# version: 0.1.0
+# Mock values only. No real account, bot or API key. Ports are rewritten by simulate.py.
+data_dir: data
+telegram:
+  api_id: 1234567
+  api_hash: "00000000000000000000000000000000"
+  bot_token: "123456:MOCK-not-a-real-token"
+  delivery_chat: -1009999999999
+llm:
+  base_url: http://127.0.0.1:18000/v1
+  api_key: mock-key
+  models:
+    filter_basic: mock-filter-basic
+    filter_smart: mock-filter-smart
+    edits: mock-edits
+    sorter: mock-sorter
+    factcheck: mock-factcheck
+    summarize: mock-summarize
+factcheck:
+  searxng_url: http://127.0.0.1:18000
+  browserless_url: http://127.0.0.1:18000
+  browserless_token: mock-token
+# Short periods so that a full run takes under a minute.
+defaults:
+  interval: 1s
+deliver_interval: 2s
+read_check_interval: 1s
+media_group_gap: 4s
+summary_max_words: 30
