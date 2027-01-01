@@ -16,6 +16,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS delivery_state (
+  singleton  INTEGER PRIMARY KEY CHECK (singleton = 1),
+  chat_id    INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sources (
   chat_id         INTEGER PRIMARY KEY,
   title           TEXT NOT NULL,
@@ -110,6 +114,11 @@ class Database:
 
     def execute(self, sql: str, params: Sequence | dict = ()) -> sqlite3.Cursor:
         return self.connection.execute(sql, params)
+
+    def bind_delivery_chat(self, chat_id: int) -> bool:
+        """Keep stored report message IDs scoped to the group that issued them."""
+        self.execute("INSERT OR IGNORE INTO delivery_state VALUES (1, ?)", (chat_id,))
+        return self.one("SELECT chat_id FROM delivery_state WHERE singleton = 1")["chat_id"] == chat_id
 
     def one(self, sql: str, params: Sequence | dict = ()) -> sqlite3.Row | None:
         return self.execute(sql, params).fetchone()

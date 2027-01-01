@@ -9,12 +9,15 @@ import logging
 import math
 import os
 import re
+import stat
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from telethon import TelegramClient, errors, functions, types, utils
 from telethon.tl.custom.file import File
+
+from .config import ConfigError
 
 log = logging.getLogger(__name__)
 
@@ -175,15 +178,22 @@ class Reader:
     def __init__(self, app, client=None):
         self.app = app
         self.data_dir = app.cfg.data_dir
-        self._client = client if client is not None else self._new_client()
+        self.client = client if client is not None else self._new_client()
         self._flood_until: dict[int | str, float] = {}
 
     def _new_client(self) -> TelegramClient:
         # The session file gives full access to the account: owner-only.
         self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         session = self.data_dir / "user.session"
-        os.close(os.open(session, os.O_WRONLY | os.O_CREAT, 0o600))
-        session.chmod(0o600)
+        try:
+            with os.fdopen(os.open(session, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+                                   | os.O_NONBLOCK, 0o600), "wb") as file:
+                status = os.fstat(file.fileno())
+                if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid():
+                    raise ConfigError("user.session must be a regular file owned by the current user")
+                os.fchmod(file.fileno(), 0o600)
+        except OSError:
+            raise ConfigError("cannot securely open user.session") from None
         telegram = self.app.cfg.telegram
         return TelegramClient(
             str(session), telegram.api_id, telegram.api_hash,
@@ -194,13 +204,19 @@ class Reader:
     # --- connection --------------------------------------------------------
 
     async def start(self):
-        await self._client.connect()
-        if not await self._client.is_user_authorized():
-            raise RuntimeError("not logged in: run `python -m newser login`")
-        await self._client.get_dialogs()  # caches entities, so numeric ids resolve
+        await self.client.connect()
+        if not await self.client.is_user_authorized():
+            raise ConfigError("not logged in: run `python -m newser login`")
+        await self._check_account()
+        await self.client.get_dialogs()  # caches entities, so numeric ids resolve
+
+    async def _check_account(self):
+        user = await self.client.get_me()
+        if user is None or user.bot:
+            raise ConfigError("user.session must be authenticated as a Telegram user")
 
     async def stop(self):
-        await self._client.disconnect()
+        await self.client.disconnect()
 
     async def login(self):
         def phone() -> str:
@@ -209,8 +225,8 @@ class Reader:
                 raise ValueError("enter the owner's phone number, not a bot token")
             return number
 
-        await self._client.start(phone=phone)
-        await self._client.disconnect()
+        await self.client.start(phone=phone)
+        await self._check_account()
 
     # --- sources -----------------------------------------------------------
 
@@ -235,15 +251,15 @@ class Reader:
         if isinstance(ref, str):
             # get_input_entity uses the session cache first. That avoids
             # ResolveUsername, which Telegram rate-limits severely.
-            entity = await self._client.get_entity(await self._client.get_input_entity(ref))
+            entity = await self.client.get_entity(await self.client.get_input_entity(ref))
             if ref in (name.lower() for name in _usernames(entity)):
                 return entity
-            return await self._client.get_entity(ref)  # the username has moved
+            return await self.client.get_entity(ref)  # the username has moved
         try:
-            return await self._client.get_entity(ref)
+            return await self.client.get_entity(ref)
         except ValueError:
-            await self._client.get_dialogs()  # joined after start()
-            return await self._client.get_entity(ref)
+            await self.client.get_dialogs()  # joined after start()
+            return await self.client.get_entity(ref)
 
     def _rejection(self, entity, chat_id: int) -> str | None:
         if isinstance(entity, (types.ChatForbidden, types.ChannelForbidden)):
@@ -264,7 +280,7 @@ class Reader:
         db = self.app.db
         last_id = 0
         if not db.execute("SELECT 1 FROM sources WHERE chat_id = ?", (chat_id,)).fetchone():
-            latest = await self._client.get_messages(entity, limit=1)  # skip the backlog
+            latest = await self.client.get_messages(entity, limit=1)  # skip the backlog
             last_id = latest[0].id if latest else 0
         is_group = isinstance(entity, types.Chat) or not entity.broadcast
         with db.transaction():
@@ -309,7 +325,7 @@ class Reader:
         if not rows:
             return 0
         ids = [i for row in rows for i in json.loads(row[1])]
-        result = await self._client.get_messages(chat_id, ids=ids)
+        result = await self.client.get_messages(chat_id, ids=ids)
         # Matched by id, not by position: Telegram may omit entries.
         present = {m.id: m for m in result if m is not None}
         changes = 0
@@ -356,7 +372,7 @@ class Reader:
         return 1
 
     async def _fetch_new(self, chat_id, is_group, last_id, no_media, started) -> int:
-        received = [m async for m in self._client.iter_messages(
+        received = [m async for m in self.client.iter_messages(
             chat_id, min_id=last_id, reverse=True, limit=FETCH_LIMIT)]
         complete = len(received) < FETCH_LIMIT
         batch = [m for m in received if m.id > last_id]
@@ -374,7 +390,7 @@ class Reader:
 
         rows = []
         if groups:
-            chat = groups[0][0].chat or await self._client.get_entity(chat_id)
+            chat = groups[0][0].chat or await self.client.get_entity(chat_id)
             texts = await self._reply_texts(chat_id, groups) if is_group else {}
             for group in groups:
                 author = context = None
@@ -397,7 +413,7 @@ class Reader:
         wanted = {i for group in groups for m in group
                   if (i := _reply_id(m, chat_id)) and i not in texts}
         if wanted:  # one request for all, not one per reply
-            for msg in await self._client.get_messages(chat_id, ids=sorted(wanted)):
+            for msg in await self.client.get_messages(chat_id, ids=sorted(wanted)):
                 if msg is not None:
                     texts[msg.id] = _text(msg)
         return texts
@@ -448,8 +464,8 @@ class Reader:
         if not wanted:
             return
         try:
-            chat = await self._client.get_entity(chat_id)
-            result = await self._client.get_messages(chat_id, ids=[w[1] for w in wanted])
+            chat = await self.client.get_entity(chat_id)
+            result = await self.client.get_messages(chat_id, ids=[w[1] for w in wanted])
             present = {m.id: m for m in result if m is not None}
             for media_id, msg_id, file_id in wanted:
                 await self._download(chat_id, chat, present.get(msg_id), media_id, file_id)
@@ -477,7 +493,7 @@ class Reader:
         part = folder / f"{target.name}.part"
         db = self.app.db
         try:
-            if await self._client.download_media(msg, file=str(part)) is None:
+            if await self.client.download_media(msg, file=str(part)) is None:
                 raise OSError("Telegram returned no file")
             part.replace(target)
         except _FLOOD:
@@ -498,8 +514,8 @@ class Reader:
     async def read_position(self, chat_id: int) -> int:
         self._check_flood(chat_id)
         try:
-            peer = await self._client.get_input_entity(chat_id)
-            result = await self._client(functions.messages.GetPeerDialogsRequest(
+            peer = await self.client.get_input_entity(chat_id)
+            result = await self.client(functions.messages.GetPeerDialogsRequest(
                 peers=[types.InputDialogPeer(peer)]))
         except _FLOOD as error:
             self._flood(chat_id, error)
@@ -511,7 +527,7 @@ class Reader:
             return
         self._check_flood(chat_id)
         try:
-            await self._client.send_read_acknowledge(chat_id, max_id=max_id)
+            await self.client.send_read_acknowledge(chat_id, max_id=max_id)
         except _FLOOD as error:
             self._flood(chat_id, error)
             raise

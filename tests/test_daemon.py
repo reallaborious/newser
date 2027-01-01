@@ -15,7 +15,8 @@ from fakes import (
     write_config,
 )
 from newser import daemon as daemon_module
-from newser import edits, factchecker, filtering, sender, sorter, summarizer
+from newser import config, edits, factchecker, filtering, reader, sender, sorter, summarizer
+from newser.__main__ import main
 from newser.daemon import Daemon
 from newser.db import to_iso, utcnow
 from newser.llm import LLMError
@@ -166,7 +167,7 @@ async def test_reload(app):
     daemon = Daemon(app)
     directory = app.cfg.path.parent
     write_config(directory, deliver_interval="1m",
-                 telegram={"api_id": 2, "api_hash": "h", "bot_token": "t", "delivery_chat": -5})
+                 telegram={"api_id": 2, "api_hash": "h", "delivery_chat": -5})
     await daemon.reload_config()
     assert app.cfg.deliver_interval == timedelta(minutes=1)
     assert app.cfg.telegram.delivery_chat == DELIVERY_CHAT  # needs a restart
@@ -182,7 +183,6 @@ async def test_run_and_stop(app, monkeypatch):
         log.append(("delivery chat", None))
 
     monkeypatch.setattr(sender, "check_delivery_chat", check_delivery_chat)
-    monkeypatch.setattr(sender, "sync_read", recorder(log, "sync_read"))
     monkeypatch.setattr(sender, "expire", recorder(log, "expire"))
     for module in (filtering, sorter, edits):
         monkeypatch.setattr(module, "run", recorder(log, module.__name__))
@@ -194,10 +194,10 @@ async def test_run_and_stop(app, monkeypatch):
     daemon.stopping.set()
     await asyncio.wait_for(task, 5)
     assert [name for name, _ in log] == [
-        "delivery chat", "newser.filtering", "newser.sorter", "newser.edits", "sync_read", "expire",
+        "delivery chat", "newser.filtering", "newser.sorter", "newser.edits", "expire",
     ]
     assert [name for name, _ in app.reader.calls] == ["start", "resolve", "fetch", "download_pending"]
-    assert app.bot.called("start") == [{"bot_token": "1:token"}]
+    assert not app.reader.client.called("start")
 
 
 async def test_stop_while_waiting_for_the_network(app):
@@ -207,7 +207,33 @@ async def test_stop_while_waiting_for_the_network(app):
     await settle()
     daemon.stopping.set()
     await asyncio.wait_for(task, 1)
-    assert not app.bot.calls
+    assert not app.reader.client.calls
+
+
+@pytest.mark.parametrize("command", ["run", "login"])
+def test_cli_cannot_open_a_session_held_by_another_instance(tmp_path, command, capsys):
+    path = write_config(tmp_path)
+    data_dir = config.load(path).data_dir
+    with daemon_module._session_lock(data_dir):
+        assert main(["--config", str(path), command]) == 1
+        assert "already in use" in capsys.readouterr().err
+        assert not (data_dir / "user.session").exists()
+
+
+async def test_bot_session_is_rejected_before_loading_dialogs(app):
+    client = app.reader.client
+    client.is_bot = True
+    owner = reader.Reader(app, client=client)
+    with pytest.raises(config.ConfigError, match="authenticated as a Telegram user"):
+        await owner.start()
+    assert not client.called("get_dialogs")
+
+
+async def test_delivery_permissions_belong_to_the_owner(app):
+    await sender.check_delivery_chat(app)
+    app.reader.client.delivery_admin.clear()
+    with pytest.raises(config.ConfigError, match="owner account must be an administrator"):
+        await sender.check_delivery_chat(app)
 
 
 async def test_retry_waits_for_the_network(monkeypatch):

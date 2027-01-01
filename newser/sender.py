@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 from telethon import errors
 from telethon.tl import types
 
+from .config import ConfigError
+
 __version__ = "0.1.1"
 
 log = logging.getLogger(__name__)
@@ -283,7 +285,7 @@ async def _input_media(app, row):
         if not name.lower().endswith((".jpg", ".jpeg", ".png")):
             name += ".jpg"
         return types.InputMediaUploadedPhoto(
-            await app.bot.upload_file(str(path), file_name=name))
+            await app.reader.client.upload_file(str(path), file_name=name))
 
     mime = (FIXED_MIME.get(kind) or mimetypes.guess_type(name)[0]
             or mimetypes.guess_type(path.name)[0]
@@ -307,7 +309,7 @@ async def _input_media(app, row):
             attributes.append(types.DocumentAttributeImageSize(width, height))
 
     return types.InputMediaUploadedDocument(
-        await app.bot.upload_file(str(path), file_name=name), mime, attributes,
+        await app.reader.client.upload_file(str(path), file_name=name), mime, attributes,
         force_file=kind == "file" or None,
         nosound_video=kind in ("video", "video_note") or None)
 
@@ -331,11 +333,11 @@ async def _call(app, lines, unit, reply_to):
     """One Telegram send: a text message, a file or an album. Returns the new ids."""
     chat = _delivery_chat(app)
     if not unit:
-        message = await app.bot.send_message(
+        message = await app.reader.client.send_message(
             chat, _render(lines), parse_mode="html", link_preview=False, reply_to=reply_to)
         return [message.id]
     files = [media for _, media in unit]
-    sent = await app.bot.send_file(
+    sent = await app.reader.client.send_file(
         chat, files if len(files) > 1 else files[0],
         caption=_render(lines), parse_mode="html", reply_to=reply_to)
     return [m.id for m in (sent if isinstance(sent, list) else [sent])]
@@ -398,18 +400,17 @@ async def _publish(app, item_id, lines, files, twins, on_sent, reply_to=None, th
 async def check_delivery_chat(app):
     """Raise if delivery_chat cannot work."""
     chat_id = _delivery_chat(app)
-    chat = await app.bot.get_entity(chat_id)
+    chat = await app.reader.client.get_entity(chat_id)
     if not (isinstance(chat, types.Channel) and chat.megagroup):
-        raise RuntimeError(
+        raise ConfigError(
             "delivery_chat must be a supergroup. Set 'Chat history for new members' to "
             "'Visible' to convert a basic group, then use the new chat id.")
     if chat.forum:
-        raise RuntimeError("delivery_chat must have Topics switched off")
-    rights = await app.bot.get_permissions(chat, "me")
-    if not (rights.is_admin and rights.delete_messages):
-        raise RuntimeError("the bot must be an administrator of delivery_chat "
-                           "with the right to delete messages")
-    await app.reader.read_position(chat_id)  # raises if the owner has no access
+        raise ConfigError("delivery_chat must have Topics switched off")
+    rights = await app.reader.client.get_permissions(chat, "me")
+    if not (rights.is_creator or (rights.is_admin and rights.delete_messages)):
+        raise ConfigError("the owner account must be an administrator of delivery_chat "
+                          "with the right to delete messages")
 
 
 def caption_room(app, item_id):
@@ -532,33 +533,6 @@ async def deliver_late(app, item_id):
             _write(app, "UPDATE messages SET post_msg_id = ? WHERE id = ?", mark, message["id"])
 
 
-async def sync_read(app):
-    """Mark source messages read up to the first one whose post the owner has not read."""
-    delivery = _delivery_chat(app)
-    position = await app.reader.read_position(delivery) or 0
-    now = datetime.now(timezone.utc)
-    for source in _all(app, "SELECT chat_id, read_marked_id FROM sources WHERE chat_id != ?",
-                       delivery):
-        chat_id = source["chat_id"]
-        unresolved = _all(app, """
-            SELECT msg_id, expires_at FROM messages
-            WHERE chat_id = ? AND status != 'dropped' AND deleted_at IS NULL
-              AND (post_msg_id IS NULL OR post_msg_id > ?)
-            ORDER BY msg_id""", chat_id, position)
-        first = next((m["msg_id"] for m in unresolved if not _expired(m, now)), None)
-        target = _one(app, """
-            SELECT MAX(last_msg_id) AS id FROM messages
-            WHERE chat_id = ? AND (? IS NULL OR msg_id < ?)""", chat_id, first, first)["id"]
-        if target is None or target <= source["read_marked_id"]:
-            continue
-        try:
-            await app.reader.mark_read(chat_id, target)
-        except Exception:
-            log.exception("source %s: mark_read failed", chat_id)
-            continue
-        _write(app, "UPDATE sources SET read_marked_id = ? WHERE chat_id = ?", target, chat_id)
-
-
 async def expire(app):
     """Delete the posts and local files of items whose messages have all expired."""
     now = datetime.now(timezone.utc)
@@ -572,7 +546,7 @@ async def expire(app):
         post_ids = json.loads(item["post_ids"])
         if post_ids:
             try:
-                await app.bot.delete_messages(_delivery_chat(app), post_ids)
+                await app.reader.client.delete_messages(_delivery_chat(app), post_ids)
             except Exception:
                 log.exception("item %s: expired posts not deleted", item["id"])
                 continue

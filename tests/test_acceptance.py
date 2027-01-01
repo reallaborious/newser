@@ -239,20 +239,6 @@ def path(app, name):
     return app.cfg.data_dir / name
 
 
-async def test_sender_marks_read_only_what_the_owner_read(app):
-    add_channel(app, A)
-    item = add_item(app.db)
-    add_message(app.db, A, 1, "one", item_id=item)
-    add_message(app.db, A, 2, "ad", status="dropped")
-    await sender.deliver(app, item)
-    post = app.bot.sent[0].ids[-1]
-    await sender.sync_read(app)  # nobody, or another member only, has read it
-    assert app.reader.marked == []
-    app.reader.positions[DELIVERY_CHAT] = post
-    await sender.sync_read(app)
-    assert app.reader.marked == [(A, 2)]
-
-
 async def test_sender_one_album_with_the_summary_and_one_copy_per_file(app):
     item = add_item(app.db, summary="Summary.")
     for number, chat in enumerate((A, B, C)):
@@ -265,7 +251,7 @@ async def test_sender_one_album_with_the_summary_and_one_copy_per_file(app):
         if chat == B:
             add_media(app.db, message, "photo", path=path(app, "same.jpg"), file_id=1)
     await sender.deliver(app, item)
-    (post,) = app.bot.sent
+    (post,) = app.reader.client.sent
     assert len(post.files) == 5 and "Summary." in post.text
     assert set(column(app, "media", "state")) == {"posted"}
 
@@ -277,7 +263,7 @@ async def test_sender_photo_and_document(app):
     add_media(app.db, message, "photo", path=path(app, "p.jpg"))
     add_media(app.db, message, "file", path=path(app, "d.pdf"))
     await sender.deliver(app, item)
-    first, second = app.bot.sent
+    first, second = app.reader.client.sent
     assert second.reply_to == first.ids[0]
 
 
@@ -288,7 +274,7 @@ async def test_sender_alert_replies_and_expired_posts_are_removed(app):
     change = add_change(app.db, message, "delete", old_text="text", status="kept")  # before posting
     await sender.deliver(app, item)
     await sender.deliver_alert(app, change)
-    assert app.bot.sent[1].reply_to == app.bot.sent[0].ids[0]
+    assert app.reader.client.sent[1].reply_to == app.reader.client.sent[0].ids[0]
     app.db.update("messages", message, expires_at="2000-01-01T00:00:00+00:00")
     await sender.expire(app)
-    assert app.bot.deleted == [(DELIVERY_CHAT, app.bot.sent[0].ids + app.bot.sent[1].ids)]
+    assert app.reader.client.deleted == [(DELIVERY_CHAT, app.reader.client.sent[0].ids + app.reader.client.sent[1].ids)]

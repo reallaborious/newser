@@ -2,7 +2,7 @@
 """One full offline run of newser: check, login, run (with edits, deletion, expiry), stop.
 
 Real code: the CLI, daemon, reader, filtering, sorter, edits, factchecker, summarizer, sender,
-db, the openai client and httpx. Mocked: both Telegram clients (tests/fakes.py), and one local
+db, the openai client and httpx. Mocked: the owner Telegram client (tests/fakes.py), and one local
 HTTP server for the LLM, SearXNG and Browserless (llm_answers.py).
 
 Usage: python sim/simulate.py [-v] [--litellm /path/to/bin/litellm]
@@ -85,7 +85,10 @@ class Services(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        query = parse_qs(urlsplit(self.path).query)["q"][0]
+        queries = parse_qs(urlsplit(self.path).query).get("q")
+        if not queries:
+            return self._send(404, {"error": "unknown mock endpoint"})
+        query = queries[0]
         self.searches.append(query)
         self._send(200, {"results": llm_answers.search(query)})
 
@@ -155,7 +158,8 @@ def make_telegram():
         delivery, fakes.user(ANA, "Ana"), fakes.user(MARKO, "Marko"),
     )
     owner.post(TECH, "Backlog: posted before the first start. It must be skipped.")
-    return owner, fakes.FakeBot(delivery)
+    owner.delivery_admin.add(DELIVERY)
+    return owner
 
 
 class Capture(logging.Handler):
@@ -179,9 +183,9 @@ async def until(what, condition, timeout=30):
     print(f"  reached: {what}")
 
 
-async def scenario(app, work, owner, bot):
+async def scenario(app, work, owner):
     db = app.db
-    texts = lambda: [str(s.text) for s in bot.sent]  # noqa: E731
+    texts = lambda: [str(s.text) for s in owner.sent]  # noqa: E731
     posted = lambda part: any(part in t for t in texts())  # noqa: E731
 
     await until("3 sources resolved", lambda: len(app.channels) == 3)
@@ -207,9 +211,9 @@ async def scenario(app, work, owner, bot):
                sender_id=MARKO, reply_to=first.id)
     owner.post(GROUP, "", media=fakes.photo(7003), sender_id=ANA)
 
-    await until("7 item posts", lambda: len(bot.sent) >= 7)
+    await until("7 item posts", lambda: len(owner.sent) >= 7)
 
-    print("\nPhase 2: edits, a deletion, expiry, the owner reads the posts")
+    print("\nPhase 2: edits, a deletion, and expiry")
     owner.edit(TECH, t1.id, text=t1.message.replace("18%", "81%"))
     owner.edit(WORLD, w_bikes.id, text=w_bikes.message.replace("centre", "center"))
     owner.delete(WORLD, w_tram.id)
@@ -217,10 +221,8 @@ async def scenario(app, work, owner, bot):
     await until("deletion alert", lambda: posted("🗑 Deleted"))
     await until("spelling edit judged", lambda: db.one(
         "SELECT 1 FROM changes WHERE status = 'ignored'"))
-    await until("expired post deleted", lambda: bot.deleted)
-    owner.read_max[DELIVERY] = max(i for s in bot.sent for i in s.ids)
-    await until("sources marked read", lambda: all(
-        owner.read_max.get(c, 0) > 0 for c in (TECH, WORLD, GROUP)))
+    await until("expired post deleted", lambda: owner.deleted)
+    owner.read_max[DELIVERY] = max(i for s in owner.sent for i in s.ids)
 
     print("\nPhase 3: invalid channel file, SIGHUP, SIGTERM")
     (work / "channels" / "broken.yaml").write_text("source: not a chat\n", encoding="utf-8")
@@ -228,17 +230,17 @@ async def scenario(app, work, owner, bot):
     await asyncio.sleep(1.5)
 
 
-def verify(work, owner, bot, log):
+def verify(work, owner, log):
     db = sqlite3.connect(work / "data" / "newser.db")
     one = lambda sql: db.execute(sql).fetchone()[0]  # noqa: E731
-    posts = [str(s.text) for s in bot.sent]
+    posts = [str(s.text) for s in owner.sent]
 
     def post(part):
         found = [p for p in posts if part in p]
         assert found, f"no post contains {part!r}"
         return found[0]
 
-    album = [s for s in bot.sent if len(s.files) == 2]
+    album = [s for s in owner.sent if len(s.files) == 2]
     checks = {
         "backlog message skipped": not one(
             "SELECT count(*) FROM messages WHERE text LIKE 'Backlog%'"),
@@ -259,8 +261,11 @@ def verify(work, owner, bot, log):
         "edit alert rechecked as fake": "⚠️ Fake:" in post("✏️ Edited"),
         "deletion alert": "new tram" in post("🗑 Deleted"),
         "spelling-only edit ignored": sum("✏️ Edited" in p for p in posts) == 1,
-        "expired post deleted from delivery chat": len(bot.deleted) == 1,
-        "sources marked read": all(owner.read_max.get(c, 0) > 0 for c in (TECH, WORLD, GROUP)),
+        "expired post deleted from delivery chat": len(owner.deleted) == 1,
+        "outbound reports leave source unread markers alone":
+            not owner.called("send_read_acknowledge"),
+        "one user client serves reads and reports":
+            len(owner.called("connect")) == 1 and bool(owner.called("iter_messages") and owner.sent),
         "no media files left on disk": not [
             p for p in (work / "data" / "media").rglob("*") if p.is_file()],
         "LLM request retried after HTTP 500": Services.fail_next == 0,
@@ -307,15 +312,14 @@ def main():
             "127.0.0.1:18000", f"127.0.0.1:{server.server_port}"), encoding="utf-8")
         config.chmod(0o600)
 
-        owner, bot = make_telegram()
+        owner = make_telegram()
         reader.TelegramClient = lambda *args, **kwargs: owner
-        daemon.TelegramClient = lambda *args, **kwargs: bot
         failures = []
         run_daemon = daemon.Daemon.run
 
         async def run_with_scenario(self):
             task = asyncio.create_task(run_daemon(self))
-            driver = asyncio.create_task(scenario(self.app, work, owner, bot))
+            driver = asyncio.create_task(scenario(self.app, work, owner))
             try:
                 await asyncio.wait({task, driver}, return_when=asyncio.FIRST_COMPLETED)
                 if driver.done():
@@ -341,8 +345,8 @@ def main():
         code = cli("run")
 
         print("\nPosts in the delivery chat:")
-        numbers = {i: n for n, sent in enumerate(bot.sent, 1) for i in sent.ids}
-        for number, sent in enumerate(bot.sent, 1):
+        numbers = {i: n for n, sent in enumerate(owner.sent, 1) for i in sent.ids}
+        for number, sent in enumerate(owner.sent, 1):
             reply = f", reply to post {numbers[sent.reply_to]}" if sent.reply_to else ""
             print(f"\n--- {number}: {sent.method}, {len(sent.files)} file(s){reply}")
             print(sent.text)
@@ -350,7 +354,7 @@ def main():
         checks = {"daemon stopped with exit code 0": code == 0,
                   "scenario completed": not failures}
         try:
-            checks |= verify(work, owner, bot, capture.records)
+            checks |= verify(work, owner, capture.records)
             checks["LLM requests took the expected route"] = Services.keys == {f"Bearer {llm_key}"}
         except Exception as error:
             failures.append(repr(error))

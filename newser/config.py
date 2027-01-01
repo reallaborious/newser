@@ -51,7 +51,6 @@ class ConfigError(Exception):
 class Telegram:
     api_id: int
     api_hash: str = field(repr=False)
-    bot_token: str = field(repr=False)
     delivery_chat: int
 
 
@@ -236,7 +235,6 @@ _RULES = {name: (_rule_list, BUILTIN_RULES[name]) for name in RULE_NAMES}
 _TELEGRAM = {
     "api_id": (_integer(1), _REQUIRED),
     "api_hash": (_text, _REQUIRED),
-    "bot_token": (_text, _REQUIRED),
     "delivery_chat": (_integer(maximum=-1), _REQUIRED),
 }
 _LLM = {
@@ -326,10 +324,13 @@ def load(path: Path | str) -> Config:
 
     llm = _read(f"{where}llm.", data.get("llm"), _LLM)
     llm["models"] = _read(f"{where}llm.models.", llm["models"], _MODELS)
+    telegram = _mapping(f"{where}telegram.", data.get("telegram"), (*_TELEGRAM, "bot_token"))
+    # Accept old files without retaining, validating or logging the obsolete credential.
+    telegram = {key: value for key, value in telegram.items() if key != "bot_token"}
     group_defaults = data.get("group_defaults", {"no_media": True})
     return Config(
         path=path,
-        telegram=Telegram(**_read(f"{where}telegram.", data.get("telegram"), _TELEGRAM)),
+        telegram=Telegram(**_read(f"{where}telegram.", telegram, _TELEGRAM)),
         llm=Llm(**llm),
         factcheck=FactCheck(**_read(f"{where}factcheck.", data.get("factcheck"), _FACTCHECK)),
         defaults=_read(f"{where}defaults.", data.get("defaults"), _SETTINGS),

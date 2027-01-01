@@ -64,6 +64,7 @@ class Setup:
     def __init__(self, app):
         self.app = app
         self.client = FakeTelegramClient(channel(1000000000, "Delivery", megagroup=True))
+        self.client.delivery_admin.add(DELIVERY_CHAT)
         self.news = self.client.add_entity(channel(11, "News", username="newsroom"))
         self.wire = self.client.add_entity(channel(12, "Wire", username="wirefeed"))
         self.chat = self.client.add_entity(channel(13, "Chat", megagroup=True))
@@ -103,7 +104,7 @@ class Setup:
 
 
 def shown(sent):
-    """The visible text of a bot post."""
+    """The visible text of a report."""
     return re.sub(r"<[^>]+>", "", str(sent.text))
 
 
@@ -116,10 +117,11 @@ def no_warnings(caplog):
     assert problems == []
 
 
-async def test_post_read_edit_delete_late_duplicate_and_expiry(app, no_warnings):
+async def test_post_edit_delete_late_duplicate_and_expiry(app, no_warnings):
     setup = Setup(app)
     await setup.start()
-    bot, client = app.bot, setup.client
+    client = setup.client
+    assert app.reader.client is client
 
     # Two channels report one event; an advertisement is dropped.
     setup.post(setup.news, "Fire in the port, 3 injured.", media=photo(10))
@@ -130,7 +132,7 @@ async def test_post_read_edit_delete_late_duplicate_and_expiry(app, no_warnings)
     await setup.fetch(setup.wire)
     await setup.daemon.delivery_cycle()
 
-    (post,) = bot.sent
+    (post,) = client.sent
     assert post.method == "send_file" and len(post.files) == 2
     for media in post.files:
         assert bytes(media)  # Telethon can serialize the request
@@ -140,12 +142,12 @@ async def test_post_read_edit_delete_late_duplicate_and_expiry(app, no_warnings)
     assert setup.rows("SELECT state FROM media") == [{"state": "posted"}] * 2
     assert list((app.cfg.data_dir / "media").rglob("*.jpg")) == []
 
-    # Marked as read only after the owner has read the post.
-    await setup.daemon.sync_cycle()
+    # An outbound report never acknowledges the source messages.
+    await setup.daemon.expiry_cycle()
     assert client.read_max.get(setup.news, 0) == 0
     client.read_max[DELIVERY_CHAT] = post.ids[-1]
-    await setup.daemon.sync_cycle()
-    assert (client.read_max[setup.news], client.read_max[setup.wire]) == (1, 2)
+    await setup.daemon.expiry_cycle()
+    assert not client.called("send_read_acknowledge")
 
     # An edit is checked again and alerted as a reply.
     client.edit(setup.news, 1, text="Fire in the port, 3 dead.")
@@ -154,27 +156,27 @@ async def test_post_read_edit_delete_late_duplicate_and_expiry(app, no_warnings)
     assert setup.llm.checked[-1]["messages"][0]["text"] == "Fire in the port, 3 dead."
     assert setup.rows("SELECT verdict FROM changes") == [{"verdict": "confirmed"}]
     await setup.daemon.delivery_cycle()
-    assert shown(bot.sent[-1]).startswith("✏️ Edited: Injured became dead.")
-    assert bot.sent[-1].reply_to == post.ids[0]
+    assert shown(client.sent[-1]).startswith("✏️ Edited: Injured became dead.")
+    assert client.sent[-1].reply_to == post.ids[0]
 
     client.delete(setup.wire, 1)
     await setup.fetch(setup.wire)
     await setup.daemon.delivery_cycle()
-    assert shown(bot.sent[-1]).startswith("🗑 Deleted\nPort fire: 3 injured.")
+    assert shown(client.sent[-1]).startswith("🗑 Deleted\nPort fire: 3 injured.")
 
     # A duplicate after delivery adds its file to the sent item.
     setup.post(setup.news, "Port fire, 3 injured.", media=document(20, "file", name="report.pdf"))
     await setup.fetch(setup.news)
     await setup.daemon.delivery_cycle()
-    late = bot.sent[-1]
+    late = client.sent[-1]
     assert late.method == "send_file" and late.reply_to == post.ids[0]
     assert shown(late) == "News" and bytes(late.files[0])
 
     # All messages expired: the posts are removed.
     app.db.execute("UPDATE messages SET expires_at = ?", (to_iso(utcnow() - timedelta(minutes=1)),))
-    await setup.daemon.sync_cycle()
-    posted = [i for sent in bot.sent for i in sent.ids]
-    assert bot.deleted == [(DELIVERY_CHAT, posted)]
+    await setup.daemon.expiry_cycle()
+    posted = [i for sent in client.sent for i in sent.ids]
+    assert client.deleted == [(DELIVERY_CHAT, posted)]
     setup.stop()
 
 
@@ -190,10 +192,10 @@ async def test_group_chat_item_and_media_kinds(app, no_warnings):
     await setup.fetch()
     await setup.daemon.delivery_cycle()
 
-    texts = [shown(sent) for sent in app.bot.sent]
+    texts = [shown(sent) for sent in app.reader.client.sent]
     group = next(t for t in texts if "release" in t)
     assert "Ana Ilić: A new release is out.\nAna Ilić: It fixes the login bug." in group
-    files = [media for sent in app.bot.sent for media in sent.files]
+    files = [media for sent in app.reader.client.sent for media in sent.files]
     assert len(files) == len(kinds)
     for media in files:
         assert bytes(media)
