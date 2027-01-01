@@ -17,7 +17,6 @@ data_dir: ~/.local/share/newser
 telegram:
   api_id: 12345                   # from my.telegram.org
   api_hash: "replace"
-  bot_token: "replace"            # from @BotFather
   delivery_chat: -1001234567890
 
 llm:
@@ -85,7 +84,7 @@ def test_spec_example_equals_the_built_in_defaults(tmp_path):
         "summary_max_words", "max_media_mb",
     ):
         assert getattr(spec, name) == getattr(minimal, name), name
-    for secret in ("api_hash", "bot_token", "api_key"):
+    for secret in ("api_hash", "api_key"):
         assert secret not in repr(spec)  # secrets stay out of logs
 
 
@@ -109,6 +108,15 @@ def test_yaml_error_does_not_quote_the_file(tmp_path):
     with pytest.raises(config.ConfigError, match="line 2") as error:
         config.load(path)
     assert "SECRET" not in str(error.value)
+
+
+def test_obsolete_bot_token_is_discarded(tmp_path):
+    path = write_config(tmp_path)
+    current = config.load(path)
+    path.write_text(path.read_text().replace("telegram:\n", "telegram:\n  bot_token: obsolete\n"))
+    assert config.load(path) == current
+    assert not hasattr(current.telegram, "bot_token")
+    assert config.check(path) == []
 
 
 def test_channel_file(tmp_path):

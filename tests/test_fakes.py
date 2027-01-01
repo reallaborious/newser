@@ -94,22 +94,22 @@ async def test_read_position_and_download(client, tmp_path):
     assert await message.download_media(file=str(tmp_path)) == str(tmp_path / "a.pdf")
 
 
-async def test_bot_rejects_what_telethon_or_telegram_rejects(app, tmp_path):
+async def test_client_rejects_what_telethon_or_telegram_rejects(app, tmp_path):
     path = tmp_path / "a.jpg"
     path.write_bytes(b"x")
     with pytest.raises(TypeError):
-        await app.bot.send_message(DELIVERY_CHAT, "x", reply_to_message_id=1)
+        await app.reader.client.send_message(DELIVERY_CHAT, "x", reply_to_message_id=1)
     with pytest.raises(errors.MessageTooLongError):
-        await app.bot.send_message(DELIVERY_CHAT, "x" * 4097, parse_mode="html")
+        await app.reader.client.send_message(DELIVERY_CHAT, "x" * 4097, parse_mode="html")
     with pytest.raises(errors.MediaCaptionTooLongError):
-        await app.bot.send_file(DELIVERY_CHAT, path, caption="x" * 1025, parse_mode="html")
+        await app.reader.client.send_file(DELIVERY_CHAT, path, caption="x" * 1025, parse_mode="html")
     with pytest.raises(ValueError, match="ignores attributes"):
         attributes = [types.DocumentAttributeFilename("a")]
-        await app.bot.send_file(DELIVERY_CHAT, [path, path], attributes=attributes)
-    assert app.bot.sent == []
+        await app.reader.client.send_file(DELIVERY_CHAT, [path, path], attributes=attributes)
+    assert app.reader.client.sent == []
     # HTML tags do not count towards the limits.
-    await app.bot.send_file(DELIVERY_CHAT, path, caption=f"<b>{'x' * 1024}</b>", parse_mode="html")
-    assert len(app.bot.sent) == 1
+    await app.reader.client.send_file(DELIVERY_CHAT, path, caption=f"<b>{'x' * 1024}</b>", parse_mode="html")
+    assert len(app.reader.client.sent) == 1
 
 
 async def test_login_prompt_needs_interactive(client):
@@ -121,15 +121,15 @@ async def test_login_prompt_needs_interactive(client):
     assert await client.is_user_authorized()
 
 
-async def test_bot_records_posts_and_failures(app, tmp_path):
+async def test_client_records_posts_and_failures(app, tmp_path):
     files = [tmp_path / "a.jpg", tmp_path / "b.jpg"]
     for path in files:
         path.write_bytes(b"x")
-    messages = await app.bot.send_file(DELIVERY_CHAT, files, caption="c")
-    assert [m.id for m in messages] == app.bot.sent[0].ids == [1, 2]
-    app.bot.fail("send_message", ConnectionError())
+    messages = await app.reader.client.send_file(DELIVERY_CHAT, files, caption="c")
+    assert [m.id for m in messages] == app.reader.client.sent[0].ids == [1, 2]
+    app.reader.client.fail("send_message", ConnectionError())
     with pytest.raises(ConnectionError):
-        await app.bot.send_message(DELIVERY_CHAT, "x", reply_to=1)
-    assert (await app.bot.send_message(DELIVERY_CHAT, "x", reply_to=1)).id == 3
-    assert [sent.reply_to for sent in app.bot.sent] == [None, 1]
-    assert len(app.bot.called("send_message")) == 2
+        await app.reader.client.send_message(DELIVERY_CHAT, "x", reply_to=1)
+    assert (await app.reader.client.send_message(DELIVERY_CHAT, "x", reply_to=1)).id == 3
+    assert [sent.reply_to for sent in app.reader.client.sent] == [None, 1]
+    assert len(app.reader.client.called("send_message")) == 2

@@ -5,13 +5,12 @@ version: 0.1.2
 
 # sender.py
 
-Read `newser.md` first. Posts items and alerts to the delivery chat, and marks source messages as read after the owner has read the posts.
+Read `newser.md` first. Posts items and alerts to the delivery chat through the owner's account.
 
 ```python
 deliver(app, item_id)
 deliver_alert(app, change_id)
 deliver_late(app, item_id)
-sync_read(app)
 expire(app)
 caption_room(app, item_id) -> int
 ```
@@ -19,17 +18,19 @@ caption_room(app, item_id) -> int
 ## Input
 
 - Rows in `items`, `messages`, `media`, `changes`.
-- `telegram.delivery_chat`, the bot client (`app.bot`), `reader.read_position`.
+- `telegram.delivery_chat`, the shared owner client (`app.reader.client`).
 
 ## Output
 
 - Posts in `delivery_chat`.
 - `items.status`, `items.post_ids`, `messages.post_msg_id`, `media.state`, `changes.status`.
-- `sources.read_marked_id`; read marks in source chats.
 
 ## Delivery chat
 
-It must be a supergroup with Topics (forum mode) off, with the bot and the owner as members. The bot is an administrator with the right to delete messages, which `expire` needs. Only in a supergroup do the bot and the owner see the same message ids. Check this at start and stop with an error otherwise. A new Telegram group is a basic group; setting "Chat history for new members" to "Visible" converts it to a supergroup.
+Use a supergroup with Topics switched off. The owner account must be a creator or
+an administrator with permission to delete messages, including reports from an
+older release. A basic group can be converted to a supergroup by setting "Chat
+history for new members" to "Visible". The daemon validates the destination at startup.
 
 ## Text
 
@@ -101,25 +102,13 @@ For a `sent` item that has `ready` media or messages without `post_msg_id` (dupl
 2. Send the unposted files with `removed = 0` as replies, with the source links as caption, and append the ids to `items.post_ids`. If `post_ids` is empty, send without a reply.
 3. Set each missing `post_msg_id` to the id of the last reply, or to the highest `post_msg_id` of the item if nothing was sent.
 
-## sync_read
-
-1. `pos = reader.read_position(delivery_chat)`. Only the owner's reading counts.
-2. A message is **resolved** if it is `dropped`, deleted, expired, or has `post_msg_id <= pos`.
-3. For each source:
-   - `first` = lowest `msg_id` of an unresolved message;
-   - `target` = highest `last_msg_id` of a resolved message below `first` (of all resolved messages if none is unresolved);
-   - if `target > read_marked_id`, call `reader.mark_read(chat_id, target)` and store `target`.
-4. Never call `mark_read` for `delivery_chat`.
-
 ## expire
 
 For a `sent` item whose messages all have `expires_at` in the past: delete its `post_ids` from `delivery_chat`, clear `post_ids`, and delete its local files.
 
 ## Acceptance checks (with fake clients)
 
-- Message 1 (post unread) and message 2 (dropped): nothing is marked.
-- The owner reads the post for message 1: the source is marked up to 2.
-- Another member reads the post and the owner does not: nothing is marked.
+- Outgoing reports leave source unread markers untouched.
 - A summarized item from 3 sources with 4 photos and 1 video: one album with the summary as caption.
 - An item with a photo and a document: two messages, the second a reply.
 - The same `file_id` from two sources is sent once.

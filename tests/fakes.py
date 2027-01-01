@@ -4,7 +4,7 @@
 Telegram objects are real Telethon types, so media properties (msg.sticker, msg.gif,
 msg.photo, ...), msg.file and utils.get_peer_id behave as in production.
 
-Clients:  FakeTelegramClient (owner account, for reader.py), FakeBot (app.bot),
+Clients:  FakeTelegramClient (one owner account for reading and sending),
           FakeReader (app.reader), FakeLLM (app.llm), FakeOpenAI (for llm.py).
 Telegram: channel, basic_group, user, photo, document, webpage, poll.
 Rows:     add_source, add_item, add_message, add_media, add_change.
@@ -14,7 +14,7 @@ Every client fake records its calls: fake.calls, fake.called("method") and
 fake.fail("method", error, times).
 
 The Telegram client fakes raise TypeError for arguments the real TelegramClient does not
-take, and FakeBot enforces the text and caption limits.
+take, and the fake enforces the text and caption limits.
 """
 
 from __future__ import annotations
@@ -208,6 +208,19 @@ class _FakeClient(_Recorder):
         return utils.get_input_peer(self._entity(peer))
 
 
+@dataclass
+class Sent:
+    """One successful send_message or send_file call of FakeTelegramClient."""
+
+    method: str
+    chat_id: int
+    text: object  # message text, or the caption argument ("" if none)
+    files: list  # [] for send_message
+    reply_to: int | None
+    ids: list[int]  # message ids of the post
+    options: dict  # the other keyword arguments: parse_mode, voice_note, force_document, ...
+
+
 class FakeTelegramClient(_FakeClient):
     """Stand-in for the owner account's TelegramClient, for tests of reader.py.
 
@@ -223,6 +236,11 @@ class FakeTelegramClient(_FakeClient):
         self.me_id = me_id
         self.authorized = True
         self.interactive = False
+        self.is_bot = False
+        self.sent: list[Sent] = []
+        self.deleted: list[tuple[int, list[int]]] = []
+        self.delivery_admin: set[int] = set()
+        self._upload_ids = count(1)
         self.read_max: dict[int, int] = {}
         self._history: dict[int, dict[int, tuple]] = defaultdict(dict)  # -> (class, fields)
         self._last_id: dict[int, int] = defaultdict(int)
@@ -320,7 +338,7 @@ class FakeTelegramClient(_FakeClient):
 
     async def get_me(self):
         self._call("get_me")
-        return types.User(id=self.me_id, is_self=True, access_hash=1, first_name="Owner")
+        return types.User(id=self.me_id, is_self=True, bot=self.is_bot, access_hash=1, first_name="Owner")
 
     async def get_dialogs(self, *args, **kwargs):
         _check_arguments("iter_dialogs", *args, **kwargs)
@@ -335,7 +353,9 @@ class FakeTelegramClient(_FakeClient):
         self._call("get_permissions", entity=entity, user=user)
         if getattr(self._entity(entity), "left", False):
             raise errors.UserNotParticipantError(None)
-        return SimpleNamespace(is_admin=False, is_banned=False, has_left=False)
+        admin = self._chat_id(entity) in self.delivery_admin
+        return SimpleNamespace(is_admin=admin, delete_messages=admin, is_creator=False,
+                               is_banned=False, has_left=False)
 
     async def get_messages(self, entity, limit=None, *, ids=None, min_id=0, max_id=0,
                            reverse=False):
@@ -399,58 +419,13 @@ class FakeTelegramClient(_FakeClient):
         )
 
 
-@dataclass
-class Sent:
-    """One successful send_message or send_file call of FakeBot."""
-
-    method: str
-    chat_id: int
-    text: object  # message text, or the caption argument ("" if none)
-    files: list  # [] for send_message
-    reply_to: int | None
-    ids: list[int]  # message ids of the post
-    options: dict  # the other keyword arguments: parse_mode, voice_note, force_document, ...
-
-
-class FakeBot(_FakeClient):
-    """Stand-in for the bot TelegramClient (app.bot).
-
-    sent and deleted record what happened in chats. permissions is what get_permissions
-    returns. Set on_request to answer raw requests.
-    """
-
-    def __init__(self, *entities):
-        super().__init__(*entities)
-        self.sent: list[Sent] = []
-        self.deleted: list[tuple[int, list[int]]] = []
-        self.permissions = SimpleNamespace(
-            is_admin=True, delete_messages=True, is_creator=False, is_banned=False, has_left=False
-        )
-        self.on_request = None
-        self._ids = count(1)
-
     def _record(self, method, entity, text, files, reply_to, options, number):
         chat_id = utils.get_peer_id(entity)
-        ids = [next(self._ids) for _ in range(number)]
+        messages = [self.post(chat_id, out=True) for _ in range(number)]
+        ids = [message.id for message in messages]
         reply_to = getattr(reply_to, "id", reply_to)
         self.sent.append(Sent(method, chat_id, text, files, reply_to, ids, options))
-        return [
-            types.Message(id=i, peer_id=utils.get_peer(chat_id), date=_now(), message="")
-            for i in ids
-        ]
-
-    async def start(self, *args, **kwargs):
-        _check_arguments("start", *args, **kwargs)
-        self._call("start", **kwargs)
-        return self
-
-    async def get_me(self):
-        self._call("get_me")
-        return types.User(id=2, is_self=True, bot=True, access_hash=1, first_name="Bot")
-
-    async def get_permissions(self, entity, user=None):
-        self._call("get_permissions", entity=entity, user=user)
-        return self.permissions
+        return messages
 
     async def send_message(self, entity, message="", *, reply_to=None, **options):
         _check_arguments("send_message", entity, message, reply_to=reply_to, **options)
@@ -488,7 +463,7 @@ class FakeBot(_FakeClient):
     async def upload_file(self, file, **options):
         _check_arguments("upload_file", file, **options)
         self._call("upload_file", file=file, **options)
-        return types.InputFile(id=next(self._ids), parts=1, name=Path(str(file)).name,
+        return types.InputFile(id=next(self._upload_ids), parts=1, name=Path(str(file)).name,
                                md5_checksum="")
 
     async def delete_messages(self, entity, message_ids, **options):
@@ -497,19 +472,13 @@ class FakeBot(_FakeClient):
         ids = message_ids if utils.is_list_like(message_ids) else [message_ids]
         self.deleted.append((utils.get_peer_id(entity), [getattr(i, "id", i) for i in ids]))
 
-    async def __call__(self, request):
-        self._call("__call__", request=request)
-        if self.on_request is None:
-            raise NotImplementedError(f"FakeBot: set on_request for {type(request).__name__}")
-        return self.on_request(request)
-
-
 class FakeReader(_Recorder):
     """Stand-in for reader.Reader (app.reader) in tests of sender.py and daemon.py."""
 
-    def __init__(self, db: Database | None = None):
+    def __init__(self, db: Database | None = None, *, client=None):
         super().__init__()
         self.db = db
+        self.client = client
         self.chats: dict[str, int | Exception] = {}  # source -> chat_id, or what resolve raises
         self.positions: dict[int, int] = {}  # chat_id -> the owner's read position
         self.marked: list[tuple[int, int]] = []  # (chat_id, max_id) of each mark_read
@@ -737,7 +706,7 @@ def write_config(directory: Path, *, topics: str | None = None, **settings) -> P
     data = {
         "data_dir": str(directory / "data"),
         "telegram": {
-            "api_id": 1, "api_hash": "hash", "bot_token": "1:token",
+            "api_id": 1, "api_hash": "hash",
             "delivery_chat": DELIVERY_CHAT,
         },
         "llm": {
@@ -761,9 +730,11 @@ def make_app(directory: Path, **settings) -> App:
     cfg = config.load(write_config(directory, **settings))
     db = Database(":memory:")
     delivery = channel(utils.resolve_id(DELIVERY_CHAT)[0], "Delivery", megagroup=True)
+    client = FakeTelegramClient(delivery)
+    client.delivery_admin.add(DELIVERY_CHAT)
     return App(
         cfg, topics=config.load_topics(cfg.topics_file), db=db, llm=FakeLLM(),
-        reader=FakeReader(db), bot=FakeBot(delivery),
+        reader=FakeReader(db, client=client),
     )
 
 

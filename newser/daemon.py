@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import logging
+import os
 import signal
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
-from telethon import TelegramClient, errors
+from telethon import errors
 
 from . import config, edits, factchecker, filtering, sender, sorter, summarizer
 from .db import Database, from_iso, to_iso, utcnow
@@ -50,13 +52,12 @@ ORDER BY i.created_at, i.id
 class App:
     """What every module receives as `app`."""
 
-    def __init__(self, cfg: config.Config, *, topics=None, db=None, llm=None, reader=None, bot=None):
+    def __init__(self, cfg: config.Config, *, topics=None, db=None, llm=None, reader=None):
         self.cfg = cfg
         self.topics: dict[str, list[str]] = topics or {}
         self.db: Database = db
         self.llm: LLM = llm
         self.reader: Reader = reader
-        self.bot: TelegramClient = bot
         self.channels: dict[int, config.Channel] = {}  # chat_id -> file of each active source
 
     def source_cfg(self, chat_id: int) -> config.SourceCfg:
@@ -153,8 +154,7 @@ class Daemon:
         await summarizer.run(self.app, item_id)
         await sender.deliver(self.app, item_id)
 
-    async def sync_cycle(self) -> None:
-        await self._attempt("read sync", sender.sync_read, self.app)
+    async def expiry_cycle(self) -> None:
         await self._attempt("expiry", sender.expire, self.app)
 
     async def _attempt(self, what: str, call: Callable, *args) -> None:
@@ -336,8 +336,9 @@ class Daemon:
     async def _connect(self) -> None:
         app = self.app
         await _retry("owner account", app.reader.start)
-        await _retry("bot login", lambda: app.bot.start(bot_token=app.cfg.telegram.bot_token))
         await _retry("delivery chat", lambda: sender.check_delivery_chat(app))
+        if not app.db.bind_delivery_chat(app.cfg.telegram.delivery_chat):
+            raise config.ConfigError("delivery_chat changed: use a separate data directory")
 
     async def _until_stopped(self, step) -> None:
         """Await `step`, cancelling it if stop is requested first."""
@@ -362,7 +363,7 @@ class Daemon:
         self.scan()  # creates the source tasks first, so they run before the first delivery
         tasks = [
             asyncio.create_task(self._periodic(self.delivery_cycle, lambda: cfg().deliver_interval)),
-            asyncio.create_task(self._periodic(self.sync_cycle, lambda: cfg().read_check_interval)),
+            asyncio.create_task(self._periodic(self.expiry_cycle, lambda: cfg().read_check_interval)),
             asyncio.create_task(self._watch()),
         ]
         await self.stopping.wait()
@@ -394,40 +395,54 @@ async def _retry(what: str, step: Callable) -> None:
         await asyncio.sleep(wait)
 
 
+@contextlib.contextmanager
+def _session_lock(data_dir: Path):
+    """Keep login and run from sharing the same session or database across processes."""
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(data_dir / "user.session.lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise config.ConfigError("cannot open the Newser session lock") from None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise config.ConfigError("the Newser data directory is already in use") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 async def run(config_path: Path) -> None:
     """`python -m newser run`."""
     cfg = config.load(config_path)
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    app = App(cfg, db=Database(cfg.data_dir / "newser.db"), llm=LLM(cfg.llm))
-    app.reader = Reader(app)
-    app.bot = TelegramClient(
-        str(cfg.data_dir / "bot.session"),
-        cfg.telegram.api_id,
-        cfg.telegram.api_hash,
-        connection_retries=None,  # keep reconnecting after a network outage
-    )
-    daemon = Daemon(app)
-    loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGHUP, daemon.reload_requested.set)
-    for number in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(number, daemon.stopping.set)
-    try:
-        await daemon.run()
-    finally:
-        for close in (app.reader.stop, app.bot.disconnect, app.llm.close):
-            try:
-                await close()
-            except Exception:
-                log.exception("closing failed")
-        app.db.close()
+    with _session_lock(cfg.data_dir):
+        app = App(cfg)
+        async with contextlib.AsyncExitStack() as cleanup:
+            app.db = Database(cfg.data_dir / "newser.db")
+            cleanup.callback(app.db.close)
+            app.llm = LLM(cfg.llm)
+            cleanup.push_async_callback(app.llm.close)
+            app.reader = Reader(app)
+            cleanup.push_async_callback(app.reader.stop)
+            daemon = Daemon(app)
+            loop = asyncio.get_running_loop()
+            for number, handler in (
+                (signal.SIGHUP, daemon.reload_requested.set),
+                (signal.SIGINT, daemon.stopping.set),
+                (signal.SIGTERM, daemon.stopping.set),
+            ):
+                loop.add_signal_handler(number, handler)
+                cleanup.callback(loop.remove_signal_handler, number)
+            await daemon.run()
 
 
 async def login(config_path: Path) -> None:
     """`python -m newser login`."""
     cfg = config.load(config_path)
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    reader = Reader(App(cfg))
-    try:
-        await reader.login()
-    finally:
-        await reader.stop()
+    with _session_lock(cfg.data_dir):
+        reader = Reader(App(cfg))
+        try:
+            await reader.login()
+        finally:
+            await reader.stop()

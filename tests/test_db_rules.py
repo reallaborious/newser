@@ -5,9 +5,27 @@ import pytest
 
 from fakes import add_channel, add_source
 from newser import rules
-from newser.db import from_iso, to_iso
+from newser.db import Database, from_iso, to_iso
 
 A, B = -1001000000001, -1001000000002
+
+
+def test_existing_database_keeps_report_ids_and_binds_to_one_delivery_chat(tmp_path):
+    path = tmp_path / "newser.db"
+    db = Database(path)
+    db.execute("DROP TABLE delivery_state")  # old release has no delivery binding
+    item = db.insert("items", topic="other", created_at="2026-01-01T00:00:00+00:00",
+                     status="sent", post_ids="[42]")
+    db.close()
+
+    db = Database(path)
+    try:
+        assert db.bind_delivery_chat(A)
+        assert not db.bind_delivery_chat(B)
+        assert db.bind_delivery_chat(A)
+        assert db.one("SELECT post_ids FROM items WHERE id = ?", (item,))["post_ids"] == "[42]"
+    finally:
+        db.close()
 
 
 def test_transaction_rolls_back_including_nested(app):

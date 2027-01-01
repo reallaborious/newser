@@ -5,7 +5,7 @@ version: 0.1.2
 
 # Newser
 
-A per-user Python daemon. It reads Telegram channels and group chats through the owner's account, filters messages, assigns topics, merges the same news from several sources, fact-checks, optionally summarizes, and posts the result with its media to a Telegram group through a bot. It also posts alerts for edits and deletions, and marks source messages as read after the owner has read the post.
+A per-user Python daemon. It reads Telegram channels and group chats through the owner's account, filters messages, assigns topics, merges the same news from several sources, fact-checks, optionally summarizes, and posts the result with its media to a Telegram group through the same account. It also posts alerts for edits and deletions. Sources keep their existing unread markers.
 
 To build one module, an agent needs this file and that module's file. `__main__.py`, `daemon.py`, `config.py`, `db.py`, `llm.py` and `rules.py` are specified here and are built first.
 
@@ -24,7 +24,7 @@ To build one module, an agent needs this file and that module's file. `__main__.
 ## Stack
 
 - Python 3.11+, asyncio, one process.
-- `telethon>=1.45,<2` (two clients: owner account and bot), `openai`, `httpx`, `PyYAML`, `beautifulsoup4`.
+- `telethon>=1.45,<2` (one authenticated user client), `openai`, `httpx`, `PyYAML`, `beautifulsoup4`.
 - Standard library `sqlite3`, `tomllib`, `difflib`.
 - Tests with `pytest`. No test contacts Telegram or an LLM.
 
@@ -47,7 +47,7 @@ newser/
 | `~/.config/newser/config.yaml` | general settings and secrets, mode 600 |
 | `~/.config/newser/topics.toml` | topics and their rules |
 | `~/.config/newser/channels/*.yaml` | one file per source |
-| `~/.local/share/newser/` | `newser.db`, `user.session`, `bot.session` (state) |
+| `~/.local/share/newser/` | `newser.db`, `user.session`, `user.session.lock` (state) |
 | `~/.local/share/newser/media/` | downloaded files, deleted after posting |
 
 ## CLI
@@ -60,6 +60,28 @@ newser/
 
 All accept `--config PATH`, default `~/.config/newser/config.yaml`.
 
+## Upgrade from bot delivery
+
+Stop the previous release before starting the upgrade. Keep the existing mode-0600
+`user.session` and remove `telegram.bot_token` from the local config. The loader
+accepts the obsolete key for compatibility and discards it. The old `bot.session`
+can be retired after rollback is no longer needed.
+
+Keep the original `delivery_chat` on the first upgraded run with an existing
+database. Newser adds a destination binding without rewriting existing report IDs.
+Those IDs stay valid in the original supergroup, including for replies and expiry.
+The owner account needs permission to delete old reports. Use a separate data directory
+for a different destination, with a user session provisioned by the operator.
+
+The daemon and interactive login take an exclusive lock on the data directory.
+Fetch, delivery and expiry use the same client and run under the daemon's cycle lock.
+Reports are outgoing messages in the owner account, so an inbox read position
+cannot confirm the owner read them. Newser leaves source unread markers alone.
+
+Before live processing, verify that the intended use and consent satisfy the
+[Telegram API terms](https://core.telegram.org/api/terms) and
+[content licensing terms](https://telegram.org/tos/content-licensing).
+
 ## config.yaml
 
 ```yaml
@@ -70,7 +92,6 @@ data_dir: ~/.local/share/newser
 telegram:
   api_id: 12345                   # from my.telegram.org
   api_hash: "replace"
-  bot_token: "replace"            # from @BotFather
   delivery_chat: -1001234567890
 
 llm:
@@ -117,7 +138,7 @@ default_rules:                    # a channel's list of the same name replaces o
     - "State the main facts first."
 
 deliver_interval: 10m
-read_check_interval: 1m
+read_check_interval: 1m          # interval for expiry checks
 merge_window: 48h
 merge_candidates: 60
 media_group_gap: 2m
@@ -202,7 +223,7 @@ rules.prompt(task, rule_lists) -> str                    # system prompt
 |---|---|---|
 | fetch, one per source | source `interval` | `reader.fetch`, `filtering.run`, `sorter.run`, `edits.run`, `reader.download_pending` |
 | delivery | `deliver_interval` | (1) each ready item, oldest first: `factchecker.run`, `summarizer.run`, `sender.deliver`; (2) each `kept` change of a `sent` item: `sender.deliver_alert`; (3) each `sent` item with unposted content: `sender.deliver_late` |
-| read sync | `read_check_interval` | `sender.sync_read`, `sender.expire` |
+| expiry | `read_check_interval` | `sender.expire` |
 
 - An `open` group item is ready at once. An `open` channel item is ready when, for each of its messages, the source's `last_fetch_at` is at least `media_group_gap` after `posted_at`. This keeps a photo and its following text in one post. A removed or rejected source does not delay its items.
 - One `asyncio.Lock` is held for each full cycle of any task, so cycles never overlap.
@@ -211,7 +232,7 @@ rules.prompt(task, rule_lists) -> str                    # system prompt
 
 ## Module interface
 
-`app` has `cfg` (current `config.yaml`), `topics`, `db`, `llm`, `reader`, `bot`, and `source_cfg(chat_id)`. `source_cfg` returns the channel file's settings, completed from `group_defaults` (group chats) and `defaults`. If the file was removed, it returns the defaults alone.
+`app` has `cfg` (current `config.yaml`), `topics`, `db`, `llm`, `reader`, and `source_cfg(chat_id)`. `source_cfg` returns the channel file's settings, completed from `group_defaults` (group chats) and `defaults`. If the file was removed, it returns the defaults alone.
 
 ```python
 await app.reader.fetch(chat_id)
@@ -225,7 +246,6 @@ await summarizer.run(app, item_id)       # LLMError: skip this item in this cycl
 await sender.deliver(app, item_id)
 await sender.deliver_alert(app, change_id)
 await sender.deliver_late(app, item_id)
-await sender.sync_read(app)
 await sender.expire(app)
 sender.caption_room(app, item_id)        # -> int
 ```
@@ -247,6 +267,11 @@ await llm.run_agent(model_key, system, user, tools, max_calls) -> dict
 ## Database
 
 ```sql
+CREATE TABLE delivery_state (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  chat_id INTEGER NOT NULL
+);
+
 CREATE TABLE sources (
   chat_id         INTEGER PRIMARY KEY,
   title           TEXT NOT NULL,
@@ -265,7 +290,7 @@ CREATE TABLE items (
   note_links    TEXT,               -- JSON array
   summary       TEXT,
   status        TEXT NOT NULL DEFAULT 'open',   -- open, sent
-  post_ids      TEXT NOT NULL DEFAULT '[]'      -- bot message ids; replies go to the first
+  post_ids      TEXT NOT NULL DEFAULT '[]'      -- delivery message ids; replies go to the first
 );
 CREATE TABLE messages (
   id          INTEGER PRIMARY KEY,
@@ -282,7 +307,7 @@ CREATE TABLE messages (
   link        TEXT,
   status      TEXT NOT NULL DEFAULT 'new',      -- new, dropped, kept, sorted
   item_id     INTEGER REFERENCES items(id),
-  post_msg_id INTEGER,              -- last bot message that delivered this message
+  post_msg_id INTEGER,              -- last delivery message that delivered this message
   UNIQUE (chat_id, msg_id)
 );
 CREATE TABLE media (
@@ -366,4 +391,4 @@ Logs go to the journal. Message texts are not logged at INFO level.
 - Text formatting and URLs behind linked text: keep them in posts and detect their changes.
 - One LLM call for several messages, for busy group chats.
 - Forum-type supergroups as sources (read position is per forum topic).
-- Telegram sending limits: pacing of bot posts. Version 1 relies on Telethon's flood-wait handling.
+- Telegram sending limits: pacing of reports. Version 1 relies on Telethon's flood-wait handling.
