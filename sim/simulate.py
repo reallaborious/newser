@@ -85,7 +85,10 @@ class Services(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        query = parse_qs(urlsplit(self.path).query)["q"][0]
+        queries = parse_qs(urlsplit(self.path).query).get("q")
+        if not queries:
+            return self._send(404, {"error": "unknown mock endpoint"})
+        query = queries[0]
         self.searches.append(query)
         self._send(200, {"results": llm_answers.search(query)})
 
